@@ -408,7 +408,9 @@ export class GeminiApi extends CommonApi<GeminiChatMessage, GeminiGenerateConten
 			typeof um.extra.generationConfig === "object" &&
 			"thinkingConfig" in um.extra.generationConfig;
 		if (isGeminiModel && !thinkingExtraSet) {
-			const isGemini3 = /^gemini-[3-9]/.test(normalizedModelId);
+			// `gemini-*-latest` aliases point at thinkingLevel models (hermes
+			// `gemini_uses_thinking_level`).
+			const isGemini3 = /^gemini-[3-9]/.test(normalizedModelId) || /^gemini-.*-latest$/.test(normalizedModelId);
 			if (thinkingEnabled === false || (thinkingEnabled === undefined && effort === "none")) {
 				// Actually disable thinking, not just hide the thoughts.
 				// 2.5 documents thinkingBudget:0 as the off switch; Gemini 3+
@@ -418,7 +420,7 @@ export class GeminiApi extends CommonApi<GeminiChatMessage, GeminiGenerateConten
 				const tc: Record<string, unknown> = { includeThoughts: false };
 				if (isGemini3) {
 					tc.thinkingLevel = "low";
-				} else if (normalizedModelId === "gemini-flash-latest" || normalizedModelId.startsWith("gemini-2.5-")) {
+				} else if (normalizedModelId.startsWith("gemini-2.5-")) {
 					tc.thinkingBudget = 0;
 				}
 				generationConfig.thinkingConfig = tc;
@@ -431,6 +433,12 @@ export class GeminiApi extends CommonApi<GeminiChatMessage, GeminiGenerateConten
 						tc.thinkingLevel = strong ? "high" : "low";
 					} else {
 						tc.thinkingLevel = effort === "minimal" || effort === "low" ? "low" : strong ? "high" : "medium";
+						// Flash-Lite 3.5 also takes "minimal" (live-verified, hermes
+						// _THINKING_LEVELS) — never escalate an explicit minimal.
+						// Gemini 4 rejects it, so it stays "low" elsewhere.
+						if (effort === "minimal" && /(^|\/)gemini-3\.5-flash-lite/.test(normalizedModelId)) {
+							tc.thinkingLevel = "minimal";
+						}
 					}
 					// Gemini 4 Hydrogen / Neon add "xhigh": efforts above high on the
 					// ladder (xhigh, max, ultra) use it (hermes GEMINI4_XHIGH_MODELS).

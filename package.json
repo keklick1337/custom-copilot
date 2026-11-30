@@ -29,7 +29,7 @@
 		"type": "git",
 		"url": "https://github.com/keklick1337/custom-copilot"
 	},
-	"version": "1.2.15",
+	"version": "1.2.16",
 	"engines": {
 		"vscode": "^1.134.0"
 	},
@@ -199,6 +199,11 @@
 				"command": "customcopilot.showZaiQuota",
 				"category": "Copilot Custom Models Endpoint",
 				"title": "Show Z.AI Coding Plan Quota"
+			},
+			{
+				"command": "customcopilot.refreshZaiQuota",
+				"category": "Copilot Custom Models Endpoint",
+				"title": "Refresh Z.AI Coding Plan Quota"
 			},
 			{
 				"command": "customcopilot.openConfig",
@@ -1023,6 +1028,11 @@
 					"type": "boolean",
 					"default": true,
 					"markdownDescription": "When a background agent finishes (or messages the main agent) after the main chat turn has ended, post its report as a new message to **the chat session that started it**, so the main agent continues working. When the main agent is blocked in `waitForAgents` it is woken directly instead. After 3 consecutive turns started by such posts (no user message in between), newly started agents no longer auto-post (their reports stay readable via `wait`), so agents → report → agents loops cannot run forever. If you pressed **Stop** in the chat, reports are not posted automatically (VS Code would ask about your queued messages) — a notification offers to post them instead."
+				},
+				"customcopilot.zaiQuotaStatusBar": {
+					"type": "boolean",
+					"default": true,
+					"markdownDescription": "Show the Z.AI / BigModel Coding Plan quota (5-hour and weekly prompt limits, MCP quota, reset times) in the Custom Copilot status-bar item while a Z.AI model is active — or at startup when exactly one Z.AI provider is configured. Only for a provider with a single stored API key (no remote key source); refreshed at most once a minute and every 5 minutes while the window is focused."
 				},
 				"customcopilot.recommendedPrompt": {
 					"type": "boolean",

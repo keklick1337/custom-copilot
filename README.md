@@ -454,6 +454,12 @@ for waiting on background agents (their reports arrive by themselves).
 
 - **Show Z.AI Coding Plan Quota** command: plan level, 5‑hour / weekly prompt usage and
   MCP quota with reset times, per stored key.
+- **Quota in the status bar**: while a Z.AI / BigModel model is active (or at startup, when
+  exactly one Z.AI provider is configured) the Custom Copilot status-bar item shows the prompt
+  limits — `5h 12% · wk 40%` — and its tooltip a table with every limit, what is left and when it
+  resets (↻ Refresh / Details links). Only for a provider with a single stored key and no remote
+  key source; cached for a minute, refreshed every 5 minutes while the window is focused, the
+  item turns red at 95%. Toggle: `customcopilot.zaiQuotaStatusBar` (Global Settings → Diagnostics).
 - Transient business errors inside a streamed 200 response (1302/1303/1305/1312/1234,
   `network_error`, overloaded) are retried once before anything is shown.
 - `retry-after-ms` / `retry-after` honoured up to 5 minutes, `x-should-retry: false` respected,
@@ -469,6 +475,13 @@ for waiting on background agents (their reports arrive by themselves).
 - **Responses API, GPT-6.2+:** the system prompt goes as a leading `developer` input item instead
   of top-level `instructions` (which GPT-6.2+ bills uncached every turn). Stateful
   (`previous_response_id`) requests and xAI keep `instructions`.
+- **Gemini thinking levels:** Gemini 3.5 Flash-Lite keeps an explicit `minimal`; Gemini 4 Carbon
+  tops out at `high` (only Hydrogen / Neon take `xhigh`); `gemini-*-latest` aliases use
+  `thinkingLevel` (off → `low`) instead of a thinking budget.
+- **Key rotation:** a 429 saying the plan's usage limit is spent (`usage_limit_reached`,
+  "usage limit reached") benches the key at once instead of retrying it.
+- **Responses replay:** assistant text is replayed byte-exact (no trimming), so the prompt-cache
+  prefix stays intact.
 - **Context windows:** NanoGPT's model list is read with `?detailed=true` (its plain list has no
   windows); Grok 4.x windows follow docs.x.ai when the endpoint reports none.
 

@@ -3,6 +3,7 @@ import * as vscode from "vscode";
 import { LanguageModelChatInformation, LanguageModelChatRequestMessage, LanguageModelChatTool } from "vscode";
 import { countMessageTokens, countToolTokens } from "./provideToken";
 import { getUserModels, resolveUserModelById, resolveProxyUrl } from "./utils";
+import { clearZaiQuotaCache, statusBarZaiQuota, zaiQuotaProvider, type ZaiQuotaSnapshot } from "./zaiQuota";
 import { maskProxyCredentials } from "./network";
 import type { CustomApiMode, CustomModelItem } from "./types";
 
@@ -40,18 +41,159 @@ const lastStats: DiagnosticsState = {
  */
 let statusUpdateSeq = 0;
 
+// ── Rendering state ──────────────────────────────────────────────────────────
+// The item is rendered from a base part (model / context meter, owned by
+// updateContextStatusBar) plus an optional Z.AI Coding Plan quota part that
+// arrives asynchronously.
+
+const SETTINGS_LINK = "[⚙️ Open Settings](command:customcopilot.openConfig)";
+let statusItem: vscode.StatusBarItem | undefined;
+let secretsRef: vscode.SecretStorage | undefined;
+let baseText = "$(sparkle) Copilot: Ready";
+let baseTooltip = "### 💫 **Custom Copilot Connection Diagnostics**\n\nStatus: **Ready**\n\nClick to check token usage, proxy settings, or configure the extension.\n\n";
+let baseBackground: vscode.ThemeColor | undefined;
+/** Model whose provider quota is shown (the active model, or the only Z.AI provider at startup). */
+let quotaModel: CustomModelItem | undefined;
+let quota: ZaiQuotaSnapshot | undefined;
+let quotaSeq = 0;
+const QUOTA_POLL_MS = 5 * 60_000;
+
+function quotaEnabled(): boolean {
+	return vscode.workspace.getConfiguration().get<boolean>("customcopilot.zaiQuotaStatusBar", true);
+}
+
+function relativeTime(ts: number): string {
+	const ms = ts - Date.now();
+	if (ms <= 0) {
+		return "now";
+	}
+	const min = Math.round(ms / 60_000);
+	if (min < 60) {
+		return `in ${min}m`;
+	}
+	const h = Math.floor(min / 60);
+	if (h < 48) {
+		return `in ${h}h ${min % 60}m`;
+	}
+	return `in ${Math.round(h / 24)}d`;
+}
+
+/** Status-bar suffix: "5h 12% · wk 40%" (prompt limits only). */
+function quotaShortText(q: ZaiQuotaSnapshot): string {
+	return q.limits
+		.filter((l) => l.short !== "mcp" && typeof l.percentage === "number")
+		.map((l) => `${l.short} ${Math.round(l.percentage!)}%`)
+		.join(" · ");
+}
+
+function quotaMaxPercent(q: ZaiQuotaSnapshot | undefined): number {
+	return Math.max(0, ...(q?.limits ?? []).map((l) => l.percentage ?? 0));
+}
+
+function quotaTooltip(q: ZaiQuotaSnapshot): string {
+	const plan = q.level ? ` · ${q.level.toUpperCase()}` : "";
+	let md = `---\n\n#### 🟦 Z.AI Coding Plan${plan} (\`${q.provider}\`)\n\n`;
+	if (q.error) {
+		md += `Quota unavailable: ${q.error.replace(/[|`*_[\]]/g, " ")}\n\n`;
+	} else if (q.limits.length === 0) {
+		md += "No limits reported.\n\n";
+	} else {
+		md += "| Limit | Used | Left | Resets |\n|---|---|---|---|\n";
+		for (const l of q.limits) {
+			const pct = typeof l.percentage === "number" ? `${createProgressBar(l.percentage, 100)}` : "—";
+			const used = typeof l.usage === "number" ? ` (${l.usage})` : "";
+			const left = typeof l.remaining === "number" ? String(l.remaining) : "—";
+			const reset = l.resetAt ? `${relativeTime(l.resetAt)} (${new Date(l.resetAt).toLocaleString()})` : "—";
+			md += `| ${l.label} | ${pct}${used} | ${left} | ${reset} |\n`;
+		}
+		md += "\n";
+	}
+	const age = Math.max(0, Math.round((Date.now() - q.fetchedAt) / 1000));
+	md += `_Updated ${age < 60 ? `${age}s` : `${Math.round(age / 60)}m`} ago_ · [↻ Refresh](command:customcopilot.refreshZaiQuota) · [Details](command:customcopilot.showZaiQuota)\n\n`;
+	return md;
+}
+
+/** Re-render the item from the base part + quota part. */
+function render(): void {
+	if (!statusItem) {
+		return;
+	}
+	const q = quotaEnabled() ? quota : undefined;
+	const short = q && !q.error ? quotaShortText(q) : "";
+	statusItem.text = short ? `${baseText} · $(dashboard) ${short}` : baseText;
+	const md = new vscode.MarkdownString(`${baseTooltip}${q ? quotaTooltip(q) : ""}---\n\n${SETTINGS_LINK}`);
+	md.isTrusted = true;
+	statusItem.tooltip = md;
+	const qMax = q && !q.error ? quotaMaxPercent(q) : 0;
+	statusItem.backgroundColor =
+		qMax >= 95 ? new vscode.ThemeColor("statusBarItem.errorBackground") : baseBackground ?? (qMax >= 80 ? new vscode.ThemeColor("statusBarItem.warningBackground") : undefined);
+	statusItem.show();
+}
+
+/** Point the quota part at a model (undefined / non-Z.AI hides it) and refresh it. */
+async function refreshQuota(um: CustomModelItem | undefined, force = false): Promise<void> {
+	const seq = ++quotaSeq;
+	if (!secretsRef || !quotaEnabled() || !zaiQuotaProvider(um)) {
+		quotaModel = undefined;
+		quota = undefined;
+		render();
+		return;
+	}
+	if (zaiQuotaProvider(quotaModel) !== zaiQuotaProvider(um)) {
+		quota = undefined;
+	}
+	quotaModel = um;
+	const snap = await statusBarZaiQuota(secretsRef, um, force);
+	if (seq !== quotaSeq) {
+		return;
+	}
+	quota = snap;
+	render();
+}
+
+/** Startup: show the quota when exactly one Z.AI / BigModel provider is configured. */
+function defaultQuotaModel(): CustomModelItem | undefined {
+	const zai = getUserModels().filter((m) => !!zaiQuotaProvider(m));
+	const providers = new Set(zai.map((m) => zaiQuotaProvider(m)));
+	return providers.size === 1 ? zai[0] : undefined;
+}
+
 export function initStatusBar(context: vscode.ExtensionContext): vscode.StatusBarItem {
 	// Create status bar item for token count display
 	const tokenCountStatusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
 	tokenCountStatusBarItem.name = "Custom Copilot Status";
-	tokenCountStatusBarItem.text = "$(sparkle) Copilot: Ready";
-	tokenCountStatusBarItem.tooltip = new vscode.MarkdownString(
-		"### 💫 **Custom Copilot Connection Diagnostics**\n\n" +
-			"Status: **Ready**\n\n" +
-			"Click to check token usage, proxy settings, or configure the extension."
-	);
 	tokenCountStatusBarItem.command = "customcopilot.showStatusBarMenu";
 	context.subscriptions.push(tokenCountStatusBarItem);
+	statusItem = tokenCountStatusBarItem;
+	secretsRef = context.secrets;
+	render();
+
+	// Z.AI Coding Plan quota: startup, manual refresh, key/setting changes,
+	// and a slow poll while the window is focused.
+	void refreshQuota(defaultQuotaModel());
+	const poll = setInterval(() => {
+		if (quotaModel && vscode.window.state.focused) {
+			void refreshQuota(quotaModel);
+		}
+	}, QUOTA_POLL_MS);
+	context.subscriptions.push(
+		{ dispose: () => clearInterval(poll) },
+		vscode.commands.registerCommand("customcopilot.refreshZaiQuota", async () => {
+			clearZaiQuotaCache();
+			await refreshQuota(quotaModel ?? defaultQuotaModel(), true);
+		}),
+		context.secrets.onDidChange((e) => {
+			if (e.key.startsWith("customcopilot.apiKey")) {
+				clearZaiQuotaCache();
+				void refreshQuota(quotaModel ?? defaultQuotaModel(), true);
+			}
+		}),
+		vscode.workspace.onDidChangeConfiguration((e) => {
+			if (e.affectsConfiguration("customcopilot.zaiQuotaStatusBar") || e.affectsConfiguration("customcopilot.models")) {
+				void refreshQuota(quotaModel ?? defaultQuotaModel());
+			}
+		})
+	);
 
 	// Register command to show detailed diagnostic popup
 	context.subscriptions.push(
@@ -75,6 +217,19 @@ export function initStatusBar(context: vscode.ExtensionContext): vscode.StatusBa
 						? "Sourced proxy is active for all outgoing target endpoints."
 						: "Direct standard NAT routing bypasses active proxies.",
 				},
+				...(quota && quotaEnabled()
+					? [
+						{
+							label: `$(dashboard) Z.AI quota${quota.level ? ` (${quota.level.toUpperCase()})` : ""}: ${quota.error ? "unavailable" : quotaShortText(quota) || "—"}`,
+							description: quota.provider,
+							detail: quota.error
+								? quota.error
+								: quota.limits
+									.map((l) => `${l.label} ${typeof l.percentage === "number" ? `${Math.round(l.percentage)}%` : "—"}${l.resetAt ? ` (resets ${relativeTime(l.resetAt)})` : ""}`)
+									.join(" • "),
+						},
+					]
+					: []),
 				{
 					label: "",
 					kind: vscode.QuickPickItemKind.Separator,
@@ -92,12 +247,13 @@ export function initStatusBar(context: vscode.ExtensionContext): vscode.StatusBa
 
 			if (selected?.label === "$(gear) Configure Custom Copilot") {
 				await vscode.commands.executeCommand("customcopilot.openConfig");
+			} else if (selected?.label.startsWith("$(dashboard) Z.AI quota")) {
+				await vscode.commands.executeCommand("customcopilot.refreshZaiQuota");
+				await vscode.commands.executeCommand("customcopilot.showZaiQuota");
 			}
 		})
 	);
 
-	// Show the status bar item initially
-	tokenCountStatusBarItem.show();
 	return tokenCountStatusBarItem;
 }
 
@@ -181,19 +337,17 @@ export async function updateContextStatusBar(
 		lastStats.isProxyUsed = false;
 	}
 
-	statusBarItem.text = `$(sparkle) ${model.name} · …`;
-	statusBarItem.backgroundColor = undefined;
-
-	const immediateTooltip = new vscode.MarkdownString();
-	immediateTooltip.isTrusted = true;
-	immediateTooltip.appendMarkdown(`### 💫 **Custom Copilot Diagnostics**\n\n`);
-	immediateTooltip.appendMarkdown(`- **Active Model**: \`${model.name}\`\n`);
-	immediateTooltip.appendMarkdown(`- **Context Limit**: ${formatTokenCount(maxTokens)} tokens\n`);
-	immediateTooltip.appendMarkdown(`- **Usage**: _calculating…_\n\n`);
-	immediateTooltip.appendMarkdown(`---\n\n`);
-	immediateTooltip.appendMarkdown(`[⚙️ Open Settings](command:customcopilot.openConfig)`);
-	statusBarItem.tooltip = immediateTooltip;
-	statusBarItem.show();
+	statusItem = statusBarItem;
+	baseText = `$(sparkle) ${model.name} · …`;
+	baseBackground = undefined;
+	baseTooltip =
+		`### 💫 **Custom Copilot Diagnostics**\n\n` +
+		`- **Active Model**: \`${model.name}\`\n` +
+		`- **Context Limit**: ${formatTokenCount(maxTokens)} tokens\n` +
+		`- **Usage**: _calculating…_\n\n`;
+	render();
+	// Quota of the active model's provider (cached; hidden for non-Z.AI).
+	void refreshQuota(um);
 
 	// ── Phase 2: deferred token counting ───────────────────────────────────
 	// Count tokens in the background, then update the progress bar / tooltip /
@@ -226,47 +380,32 @@ export async function updateContextStatusBar(
 	const progressBar = createProgressBar(totalTokenCount, maxTokens);
 	// Keep the model name visible alongside the context meter — "which model
 	// am I on" is the most common question the bar answers.
-	statusBarItem.text = `$(sparkle) ${model.name} · ${progressBar}`;
+	baseText = `$(sparkle) ${model.name} · ${progressBar}`;
 
-	// Format a gorgeous Markdown tooltip with status list and interactive command action
-	const tooltipMarkdown = new vscode.MarkdownString();
-	tooltipMarkdown.isTrusted = true;
-	tooltipMarkdown.appendMarkdown(`### 💫 **Custom Copilot Diagnostics**\n\n`);
-	tooltipMarkdown.appendMarkdown(`- **Active Model**: \`${model.name}\`\n`);
-	tooltipMarkdown.appendMarkdown(`- **Context Limit**: ${formatTokenCount(maxTokens)} tokens\n`);
-	tooltipMarkdown.appendMarkdown(`- **Usage Intensity**: ${progressBar} (${formatTokenCount(totalTokenCount)} / ${formatTokenCount(maxTokens)} used)\n`);
-	tooltipMarkdown.appendMarkdown(
-		`- **Messages Contribution**: ${formatTokenCount(messagesTokens)} (${Math.min((messagesTokens / maxTokens) * 100, 100).toFixed(1)}%)\n`
-	);
-	tooltipMarkdown.appendMarkdown(
-		`- **Tool Definitions**: ${formatTokenCount(toolTokens)} (${Math.min((toolTokens / maxTokens) * 100, 100).toFixed(1)}%)\n`
-	);
+	// Markdown tooltip (the Z.AI quota part and the settings link are added by render())
+	let tip = "";
+	tip += `### 💫 **Custom Copilot Diagnostics**\n\n`;
+	tip += `- **Active Model**: \`${model.name}\`\n`;
+	tip += `- **Context Limit**: ${formatTokenCount(maxTokens)} tokens\n`;
+	tip += `- **Usage Intensity**: ${progressBar} (${formatTokenCount(totalTokenCount)} / ${formatTokenCount(maxTokens)} used)\n`;
+	tip += `- **Messages Contribution**: ${formatTokenCount(messagesTokens)} (${Math.min((messagesTokens / maxTokens) * 100, 100).toFixed(1)}%)\n`;
+	tip += `- **Tool Definitions**: ${formatTokenCount(toolTokens)} (${Math.min((toolTokens / maxTokens) * 100, 100).toFixed(1)}%)\n`;
 	const headroom = Math.max(0, maxTokens - totalTokenCount);
-	tooltipMarkdown.appendMarkdown(
-		`- **Headroom Left**: ${formatTokenCount(headroom)} tokens (${Math.min((headroom / maxTokens) * 100, 100).toFixed(1)}%)\n`
-	);
-	tooltipMarkdown.appendMarkdown(
-		`- **Output Reserve**: ${formatTokenCount(model.maxOutputTokens)} tokens (${((model.maxOutputTokens / maxTokens) * 100).toFixed(1)}% of window)\n`
-	);
-	tooltipMarkdown.appendMarkdown(
-		`- **Input Window**: ${formatTokenCount(model.maxInputTokens)} tokens\n`
-	);
-	tooltipMarkdown.appendMarkdown(
-		`- **Network Routing**: ${lastStats.isProxyUsed ? `🌐 Proxy (\`${lastStats.proxyUrl}\`)` : "🔌 Direct Connection"}\n\n`
-	);
-	tooltipMarkdown.appendMarkdown(`---\n\n`);
-	tooltipMarkdown.appendMarkdown(`[⚙️ Open Settings](command:customcopilot.openConfig)`);
-	statusBarItem.tooltip = tooltipMarkdown;
+	tip += `- **Headroom Left**: ${formatTokenCount(headroom)} tokens (${Math.min((headroom / maxTokens) * 100, 100).toFixed(1)}%)\n`;
+	tip += `- **Output Reserve**: ${formatTokenCount(model.maxOutputTokens)} tokens (${((model.maxOutputTokens / maxTokens) * 100).toFixed(1)}% of window)\n`;
+	tip += `- **Input Window**: ${formatTokenCount(model.maxInputTokens)} tokens\n`;
+	tip += `- **Network Routing**: ${lastStats.isProxyUsed ? `🌐 Proxy (\`${lastStats.proxyUrl}\`)` : "🔌 Direct Connection"}\n\n`;
+	baseTooltip = tip;
 
 	// Add color coding based on token usage
 	const usagePercentage = (totalTokenCount / maxTokens) * 100;
 	if (usagePercentage >= 90) {
-		statusBarItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
+		baseBackground = new vscode.ThemeColor("statusBarItem.errorBackground");
 	} else if (usagePercentage >= 70) {
-		statusBarItem.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+		baseBackground = new vscode.ThemeColor("statusBarItem.warningBackground");
 	} else {
-		statusBarItem.backgroundColor = undefined;
+		baseBackground = undefined;
 	}
 
-	statusBarItem.show();
+	render();
 }

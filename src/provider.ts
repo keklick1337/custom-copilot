@@ -757,6 +757,12 @@ export class CustomEndpointChatProvider implements LanguageModelChatProvider {
 					if (ZAI_TERMINAL_QUOTA_RE.test(body)) {
 						return true;
 					}
+					// A spent plan/subscription usage limit stays spent until its
+					// reset: rotate on the FIRST 429 (hermes credential-pool
+					// cooldowns: usage_limit_reached / GoUsageLimit).
+					if (/usage_limit_reached|gousagelimit|usage limit (has been )?reached/i.test(body)) {
+						return true;
+					}
 					// Z.AI 1113 / 余额不足 = the key's balance is exhausted.
 					return /insufficient_quota|invalid_api_key|billing|access_terminated|account_deactivated|exceeded your current quota|"1113"|\b1113\b|insufficient balance|余额不足|insufficient credits|payment required|out of funds|budget limit exceeded|credit balance/i.test(
 						body

@@ -175,7 +175,11 @@ export class OpenaiResponsesApi extends CommonApi<ResponsesInputItem, Record<str
 				}
 			}
 
-			const joinedText = textParts.join("").trim();
+			// Replay the assistant text byte-exact (a trimmed copy breaks the
+			// prompt-cache prefix — hermes f46b4d16fe); whitespace-only text
+			// counts as empty.
+			const rawText = textParts.join("");
+			const joinedText = rawText.trim() ? (role === "assistant" ? rawText : rawText.trim()) : "";
 
 			if (role === "assistant") {
 				// Reasoning items must precede the output they produced.

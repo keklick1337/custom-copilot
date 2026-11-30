@@ -44,6 +44,7 @@ let subagentSchemaCache: Record<string, SettingSpec> | undefined;
 /** Settings outside customcopilot.subagent.* that the settings page may edit (full keys). */
 const EXTRA_WEBVIEW_SETTINGS = [
 	"customcopilot.recommendedPrompt",
+	"customcopilot.zaiQuotaStatusBar",
 	"customcopilot.schedule.enabled",
 	"customcopilot.schedule.minDelaySeconds",
 	"customcopilot.schedule.maxPending",

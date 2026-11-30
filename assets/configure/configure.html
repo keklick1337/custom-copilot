@@ -507,10 +507,17 @@
 						<details class="group" data-group="diagnostics">
 							<summary>
 								<span class="group-icon" aria-hidden="true">&#128270;</span>
-								<span class="group-heading"><span class="group-title">Diagnostics</span><span class="group-sub">Request logging for debugging</span></span>
+								<span class="group-heading"><span class="group-title">Diagnostics</span><span class="group-sub">Status bar quota, request logging</span></span>
 								<span class="group-count"></span>
 							</summary>
 							<div class="group-body">
+								<div class="setting setting-toggle" data-search="z.ai zai bigmodel glm coding plan quota limit status bar">
+									<div class="setting-text">
+										<label class="setting-title" for="set_zaiQuotaStatusBar">Z.AI quota in the status bar</label>
+										<div class="field-description">Show the Coding Plan limits (5-hour / weekly prompts, MCP, reset times) in the status-bar item while a Z.AI model is active. Only for a provider with one API key. Sets <code>customcopilot.zaiQuotaStatusBar</code>.</div>
+									</div>
+									<label class="switch" title="Z.AI quota in the status bar"><input id="set_zaiQuotaStatusBar" type="checkbox" data-subagent="customcopilot.zaiQuotaStatusBar" /><span class="slider"></span></label>
+								</div>
 								<div class="setting setting-toggle" data-search="debug request logging">
 									<div class="setting-text">
 										<label class="setting-title" for="debugRequestLogging">Debug request logging</label>
